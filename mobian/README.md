@@ -8,8 +8,8 @@ rest of this repository; see the top-level README.md.
 The scripts were written for one build machine and expect this layout under `$GTS4LV`, a work directory given to
 them in the environment: `$GTS4LV/mobian` (this folder), `$GTS4LV/kit` (`kit/` here), the kernel built in
 `$GTS4LV/build-7.2.13`, and U-Boot in `/usr/src/uboot-gts4lv`. They also take `SSH_PUBKEY` (the public key the
-image lets in as root) and `ZIPSRC` (the folder with LineageOS's `update-binary`). Adjust the other paths before
-using them elsewhere.
+image lets in as root), `ZIPSRC` (the folder with LineageOS's `update-binary`) and `DEV_USER` (the developer's
+account on the tablet). Adjust the other paths before using them elsewhere.
 
 Building
 ========
