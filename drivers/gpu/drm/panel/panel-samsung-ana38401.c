@@ -12,8 +12,8 @@
  *
  * Brightness is AID (emission duty) plus a gamma (83h) per luminance step, as
  * Samsung's smart dimming does; the gamma tables are computed offline without
- * the panel's MTP offsets (panel-samsung-ana38401-gamma.h). Changes fade over
- * about half a second (module parameter "fade").
+ * the panel's MTP offsets (panel-samsung-ana38401-gamma.h). Changes are made at
+ * once; module parameter "fade" fades them over about half a second instead.
  */
 
 #include <linux/backlight.h>
@@ -56,15 +56,51 @@ static bool keep_power;
 module_param(keep_power, bool, 0644);
 MODULE_PARM_DESC(keep_power, "Blank with display off only, keeping the panel powered (about 90 mA more)");
 
+/*
+ * Cold starts done (display on sent and checked, or given up). With the DSI
+ * clock running through the reset (clock_after_reset N), a cold start showed
+ * a broken picture (the halves out of step) or black about half the time; a
+ * blank and unblank with keep_power set right after it sends display on
+ * before the first frame, and both halves come back clean. gts4lv-powerkey
+ * waits for this count and does that, unless clock_after_reset is Y.
+ */
+static unsigned int cold_starts;
+module_param(cold_starts, uint, 0444);
+MODULE_PARM_DESC(cold_starts, "Cold starts done since the module loaded");
+
+/*
+ * N: a cold start leaves display on to a second, warm wake (a blank and
+ * unblank with keep_power), or to COLD_HOLD_MS later when none comes. Tried
+ * 2026-11-13 with the DSI clock running through the reset: no better, the
+ * panel still flashed noise and a third of the wakes stayed black. With
+ * clock_after_reset the cold start is clean and needs no second wake.
+ */
+static bool cold_display_on = true;
+module_param(cold_display_on, bool, 0644);
+MODULE_PARM_DESC(cold_display_on, "Cold start: send display on (N: leave it to a second, warm wake)");
+#define ANA38401_COLD_HOLD_MS	1500
+
+/*
+ * The Anapass TCON wants VDD on, LP11, reset, TCON_RDY and only then the HS
+ * clock (downstream samsung,anapass-power-seq). With prepare_prev_first the
+ * DSI host is up, its continuous clock running, before prepare() resets the
+ * panel: a cold start flashed noise and lost its first frame. Y: prepare()
+ * only powers and resets, the host comes up after it, and enable() sends the
+ * init commands. Read at probe.
+ */
+static bool clock_after_reset = true;
+module_param(clock_after_reset, bool, 0444);
+MODULE_PARM_DESC(clock_after_reset, "Start the DSI host after the panel reset, init from enable()");
+
 static int bl_mode = 1;
 module_param(bl_mode, int, 0644);
 MODULE_PARM_DESC(bl_mode, "Brightness commands: 0 none, 1 AID + gamma, 2 AID only");
 
-/* The panel's lowest steps (2 cd and up) look black; the slider starts here. */
-static bool fade = true;
+static bool fade;
 module_param(fade, bool, 0644);
 MODULE_PARM_DESC(fade, "Fade brightness changes over ~0.5 s instead of jumping");
 
+/* The panel's lowest steps (2 cd and up) look black; the slider starts here. */
 static int min_level = 55;
 module_param(min_level, int, 0644);
 MODULE_PARM_DESC(min_level, "Panel level (0-255) that brightness 0 maps to");
@@ -174,6 +210,7 @@ struct ana38401 {
 	bool handover;
 	bool powered;	/* vddlcd on, reset released */
 	bool blanked;	/* display off with power kept */
+	bool init_due;	/* reset done, init commands not sent yet (clock_after_reset) */
 	/* Brightness fade: panel level shown now, and where it is heading. */
 	struct delayed_work fade_work;
 	int level_shown;	/* -1: nothing sent yet */
@@ -182,6 +219,7 @@ struct ana38401 {
 	/* Display on after a cold start, sent late and checked */
 	struct delayed_work display_on_work;
 	int display_on_tries;
+	bool cold_held;	/* cold start without display on (cold_display_on N) */
 	/* debugfs "dcs": last read result */
 	u8 rx[32];
 	int rx_len;
@@ -230,6 +268,16 @@ static int ana38401_init(struct ana38401 *ctx)
 	return dsi_ctx.accum_err;
 }
 
+static int ana38401_send_level(struct ana38401 *ctx, int level);
+
+/* The panel level for a backlight brightness: min_level at 0, 255 at 255 */
+static int ana38401_bl_level(struct backlight_device *bl)
+{
+	int floor = clamp(min_level, 0, 255);
+
+	return floor + clamp(backlight_get_brightness(bl), 0, 255) * (255 - floor) / 255;
+}
+
 static int ana38401_prepare(struct drm_panel *panel)
 {
 	struct ana38401 *ctx = to_ana38401(panel);
@@ -262,9 +310,24 @@ static int ana38401_prepare(struct drm_panel *panel)
 		dev_warn(dev, "TCON not ready after 100 ms, going on\n");
 	ctx->reset_time = ktime_get();
 	dev_info(dev, "reset done, TCON ready=%d\n", rdy);
+	ctx->level_shown = -1;
+
+	/* The DSI host is not up yet: enable() sends the init. */
+	if (clock_after_reset) {
+		ctx->init_due = true;
+		return 0;
+	}
 
 	ret = ana38401_init(ctx);
-	/* The init left the panel at its own level: send ours at once. */
+	/*
+	 * The init leaves gamma offset index 4 at 360 nit: contrasty, and bright
+	 * for whatever the panel shows before display on (a flash of what its
+	 * memory held, 2026-11-13). Our level at once, the backlight's (its
+	 * lowest while that is off); drm_panel_enable() sends it again after.
+	 */
+	if (!ret && ctx->panel.backlight &&
+	    ana38401_send_level(ctx, ana38401_bl_level(ctx->panel.backlight)))
+		dev_warn(dev, "level after init not sent\n");
 	ctx->level_shown = -1;
 	if (ret) {
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
@@ -278,6 +341,7 @@ static int ana38401_enable(struct drm_panel *panel)
 	struct ana38401 *ctx = to_ana38401(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi[0] };
 	s64 since = ktime_ms_delta(ktime_get(), ctx->reset_time);
+	int ret;
 
 	/* The brightness drm_panel_enable() sends next goes out at once. */
 	ctx->off = false;
@@ -305,11 +369,25 @@ static int ana38401_enable(struct drm_panel *panel)
 		return dsi_ctx.accum_err;
 	}
 
+	if (ctx->init_due) {
+		ctx->init_due = false;
+		ret = ana38401_init(ctx);
+		if (ret) {
+			dev_err(&ctx->dsi[0]->dev, "init failed: %d\n", ret);
+			return ret;
+		}
+		if (ana38401_send_level(ctx, ana38401_bl_level(ctx->panel.backlight)))
+			dev_warn(&ctx->dsi[0]->dev, "level after init not sent\n");
+		since = ktime_ms_delta(ktime_get(), ctx->reset_time);
+		dev_info(&ctx->dsi[0]->dev, "init sent %lld ms after reset\n", since);
+	}
+
 	if (since < ANA38401_SLEEP_OUT_DELAY_MS)
 		msleep(ANA38401_SLEEP_OUT_DELAY_MS - since);
 
 	/* Not here: before the first frame (ana38401_display_on_work) */
 	ctx->display_on_tries = 0;
+	ctx->cold_held = !cold_display_on;
 	schedule_delayed_work(&ctx->display_on_work, msecs_to_jiffies(ANA38401_DISPLAY_ON_LATE_MS));
 	return 0;
 }
@@ -331,6 +409,14 @@ static void ana38401_display_on_work(struct work_struct *work)
 
 	if (ctx->off)
 		return;
+	if (ctx->cold_held) {
+		/* initialised, the first frames out: ready for the second wake */
+		ctx->cold_held = false;
+		WRITE_ONCE(cold_starts, cold_starts + 1);
+		dev_info(&dsi->dev, "cold start: display on left to a second wake\n");
+		schedule_delayed_work(&ctx->display_on_work, msecs_to_jiffies(ANA38401_COLD_HOLD_MS));
+		return;
+	}
 	ret = mipi_dsi_dcs_set_display_on(dsi);
 	if (!ret) {
 		msleep(40);	/* two frames */
@@ -341,6 +427,7 @@ static void ana38401_display_on_work(struct work_struct *work)
 	if (!ret && (mode & ANA38401_POWER_MODE_DISPLAY_ON)) {
 		dev_info(&dsi->dev, "display on (%lld ms after reset, try %d)\n",
 			 ktime_ms_delta(ktime_get(), ctx->reset_time), ctx->display_on_tries + 1);
+		WRITE_ONCE(cold_starts, cold_starts + 1);
 		return;
 	}
 	if (++ctx->display_on_tries < ANA38401_DISPLAY_ON_TRIES && !ctx->off) {
@@ -348,6 +435,7 @@ static void ana38401_display_on_work(struct work_struct *work)
 		return;
 	}
 	dev_warn(&dsi->dev, "display on did not take: power mode %02x, %d\n", mode, ret);
+	WRITE_ONCE(cold_starts, cold_starts + 1);
 }
 
 static int ana38401_disable(struct drm_panel *panel)
@@ -380,11 +468,12 @@ static int ana38401_unprepare(struct drm_panel *panel)
 	 * draw about 90 mA from the battery, in system suspend as well; with
 	 * keep_power, display off in disable() is the blank.
 	 */
-	if (keep_power) {
+	if (keep_power && !ctx->init_due) {
 		ctx->blanked = true;
 		return 0;
 	}
 
+	ctx->init_due = false;	/* never initialised: power off all the same */
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	usleep_range(5000, 6000);
 	regulator_disable(ctx->vddlcd);
@@ -483,8 +572,7 @@ static void ana38401_fade_work(struct work_struct *work)
 static int ana38401_bl_update_status(struct backlight_device *bl)
 {
 	struct ana38401 *ctx = bl_get_data(bl);
-	int floor = clamp(min_level, 0, 255);
-	int level = floor + clamp(backlight_get_brightness(bl), 0, 255) * (255 - floor) / 255;
+	int level = ana38401_bl_level(bl);
 	int ret;
 
 	ctx->level_target = level;
@@ -679,7 +767,7 @@ static int ana38401_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
-	ctx->panel.prepare_prev_first = true;
+	ctx->panel.prepare_prev_first = !clock_after_reset;
 	ctx->panel.backlight = devm_backlight_device_register(dev, dev_name(dev), dev,
 							      ctx, &ana38401_bl_ops, &props);
 	if (IS_ERR(ctx->panel.backlight))
