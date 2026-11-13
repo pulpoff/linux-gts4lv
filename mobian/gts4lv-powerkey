@@ -99,16 +99,12 @@ def set_blank(user, uid, blank):
                  "--method", "org.freedesktop.DBus.Properties.Set", DC[2], "PowerSaveMode", f"<int32 {new}>")
 
 
-# Off and on fade over half a second, like a phone: the backlight is ramped
-# here (the panel driver smooths each step) and put back exactly as it was, so
-# GNOME's own brightness stays right.
+# Off and on without a fade (the owner, 2026-11-13: fading in and out was slow on this tablet): the level
+# drops to 1 before the blank and stays there while the panel is off, and is put back exactly as it was
+# once the panel is on again, so GNOME's own brightness stays right.
 BL = (glob.glob("/sys/class/backlight/*/brightness") or [None])[0]
-FADE_S, FADE_STEPS = 0.5, 15
-# Going off is quicker, as on a phone: half a second down to the lowest level read as a slow fade that
-# stopped at a dim screen before the blank (the D-Bus call to blank takes a few tenths more).
-FADE_OFF_S = 0.25
-# The level to fade back to. Kept in a file: a restart while the panel sat at
-# the fade's 1 once read 1 as the user's level and restored "on" as near black.
+# The level to put back. Kept in a file: a restart while the panel sat at
+# the blank's 1 once read 1 as the user's level and restored "on" as near black.
 LEVEL_FILE, DEFAULT_LEVEL = "/run/gts4lv-powerkey.level", 128
 
 
@@ -149,22 +145,92 @@ def bl_set(v):
         return False
 
 
-def ramp(a, b, seconds=FADE_S):
-    for i in range(1, FADE_STEPS + 1):
-        bl_set(round(a + (b - a) * i / FADE_STEPS))
-        time.sleep(seconds / FADE_STEPS)
-
-
-def fade_in(level):
+def restore_level(level):
     # The panel takes commands ~0.8 s after the unblank; until then a write
     # fails (EINVAL) and must not be sent at all.
     end = time.monotonic() + 3
-    while not bl_set(1) and time.monotonic() < end:
+    while not bl_set(level) and time.monotonic() < end:
         time.sleep(0.05)
-    ramp(1, level)
 
 
-# A press and the power save monitor both fade the panel; one at a time. Reentrant:
+# Asleep the panel is powered off (the driver's keep_power N): ~20 mA in system sleep instead of ~280, 10+ days
+# instead of 2. But a wake is then a cold start, and that leaves the picture broken (the two halves out of step)
+# or black about half the time (2026-11-13). One more blank and unblank right after it, with the panel kept
+# powered, brings it back clean: the driver then sends display on before the first frame. The driver counts its
+# finished cold starts in cold_starts. Until then the panel is kept black, so the broken picture and the
+# second wake are not seen (the owner's idea): the level is 1 while off, and the driver's min_level, the panel
+# level brightness 0 maps to, goes to 0 for it (panel levels up to ~50 look black), then back.
+# Not needed, and not done, with the driver's clock_after_reset Y (the TCON's own power-on order: reset before
+# the DSI clock): its cold start shows a clean picture by itself, and the second wake only cost a second.
+PANEL = "/sys/module/panel_samsung_ana38401/parameters/"
+cold_from = None	# cold_starts when the panel went off powered down; None: the next wake is no cold start
+own_modes = []		# (PowerSaveMode, deadline) set by rewake, for the monitor to pass over
+
+
+def panel_param(name):
+    try:
+        return open(PANEL + name).read().strip()
+    except OSError:
+        return None
+
+
+def set_panel_param(name, value):
+    try:
+        with open(PANEL + name, "w") as f:
+            f.write(value)
+    except OSError as e:
+        log("panel", name, e)
+
+
+# The driver's min_level as set at boot. 0 here is one this program left (stopped in a cold wake): the default.
+MIN_LEVEL = panel_param("min_level")
+if MIN_LEVEL in (None, "0"):
+    MIN_LEVEL = "55"
+
+
+def going_off():
+    """The panel goes off: powered down, the next wake is a cold start, black until rewake is done."""
+    global cold_from
+    if cold_from is None and panel_param("keep_power") == "N" and panel_param("clock_after_reset") != "Y":
+        cold_from = panel_param("cold_starts")
+        set_panel_param("min_level", "0")
+
+
+def rewake(off_on):
+    """After a wake: if it was a cold start, wait for the driver to finish it, then off and on once more with
+    the panel kept powered. off_on(blank) switches the panel (mutter's power save, or docked the layout)."""
+    global cold_from
+    if cold_from is None:
+        return
+    start, cold_from = cold_from, None
+    end = time.monotonic() + 3
+    while panel_param("cold_starts") == start and time.monotonic() < end:
+        time.sleep(0.02)
+    try:
+        if panel_param("cold_starts") == start:
+            log("cold start: not done after 3 s, no second wake")
+            return
+        set_panel_param("keep_power", "Y")
+        try:
+            off_on(True)
+            time.sleep(0.3)
+            off_on(False)
+        finally:
+            set_panel_param("keep_power", "N")
+        log("cold start: woken again with the panel powered")
+    finally:
+        # the caller puts the level back, at the panel's own floor again
+        set_panel_param("min_level", MIN_LEVEL)
+
+
+def rewake_session(user, uid):
+    def off_on(blank):
+        own_modes.append(("3" if blank else "0", time.monotonic() + 3))
+        set_blank(user, uid, blank)
+    rewake(off_on)
+
+
+# A press and the power save monitor both switch the panel; one at a time. Reentrant:
 # the SIGUSR1 handler runs pressed() on the main thread.
 busy = threading.RLock()
 
@@ -186,7 +252,7 @@ def touch_lpm(on):
 
 
 # When the last press was done (CLOCK_REALTIME, like the event timestamps). A press takes up to a
-# second (fade, lock, DPMS); one made meanwhile waited in the queue and then toggled the panel again,
+# second (lock, DPMS, a second wake after a cold start); one made meanwhile waited in the queue and then toggled the panel again,
 # so a quick second press, or one made while the panel was slow to show, left the screen off.
 press_done = 0.0
 
@@ -257,16 +323,18 @@ def dock_panel(off, session=None):
         if cur and cur > 1:
             save_level(cur)
         if cur:
-            ramp(cur, 1, FADE_OFF_S)
+            bl_set(1)
         dock_off = True
+        going_off()
         session_call(*session, "/usr/local/sbin/gts4lv-panel", "off")
         touch_lpm(True)	# double tap still wakes it
     else:
         dock_off = False
         if session:
             session_call(*session, "/usr/local/sbin/gts4lv-panel", "on")
+            rewake(lambda off: session_call(*session, "/usr/local/sbin/gts4lv-panel", "off" if off else "on"))
         touch_lpm(False)
-        fade_in(saved_level or DEFAULT_LEVEL)
+        restore_level(saved_level or DEFAULT_LEVEL)
 
 
 def read_int(path, default=0):
@@ -517,7 +585,7 @@ def _pressed(want):
         locked = user not in GREETERS and "true" in screensaver(user, uid, "GetActive")
         log("press want", want, "blank", blank, "bl", bl_get(), "saved", saved_level, "locked", locked)
         if not blank and saved_level and saved_level > 1 and bl_get() == 1:
-            blank = True	# woken behind our back but still at the fade's 1
+            blank = True	# woken behind our back but still at the blank's 1
         if want is not None and want == blank:
             if not blank:
                 # Already on (mutter woke it itself, as after a resume): nothing here saw it go on, so
@@ -543,8 +611,8 @@ def _pressed(want):
             if cur and cur > 1:
                 save_level(cur)
             if cur:
-                # The panel driver's own fade lands while the blank call is on its way.
-                ramp(cur, 1, FADE_OFF_S)
+                bl_set(1)
+            going_off()
             set_blank(user, uid, True)
             touch_lpm(True)
             panel_off(True)
@@ -552,6 +620,10 @@ def _pressed(want):
             # panel's power-down drew lines and garbage on it.
         else:
             level = saved_level or (bl_get() if (bl_get() or 0) > 1 else DEFAULT_LEVEL)
+            if cold_from is not None and bl_get() != 1:
+                # Blanked by GNOME (an idle lock screen), so not at 1: the cold start must show black too.
+                # The panel is off, so the driver only stores it.
+                bl_set(1)
             touch_lpm(False)
             set_blank(user, uid, False)
             # User activity, as mutter's idle monitor sees it: it lifts the black curtain onto the
@@ -562,8 +634,9 @@ def _pressed(want):
             session_call(user, uid, "gdbus", "call", "--session", "--dest", "org.gnome.Mutter.IdleMonitor",
                          "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
                          "--method", "org.gnome.Mutter.IdleMonitor.ResetIdletime")
+            rewake_session(user, uid)
             if level:
-                fade_in(level)
+                restore_level(level)
     except subprocess.TimeoutExpired:
         pass
 
@@ -637,7 +710,7 @@ fds = {pwr_dev.fd: False} if pwr_dev else {}
 # them, and sent on through uinput.
 vol = [evdev.InputDevice(d) for d in (find_device("gpio-keys"), find_device("pm8941_resin")) if d]
 # gts4lv-touchd's double-tap device: KEY_WAKEUP wakes the screen here (grabbed,
-# so GNOME does not wake the panel on its own behind the fade).
+# so GNOME does not wake the panel on its own, behind this program's back).
 tap = find_device("gts4lv double tap")
 if tap:
     tap_dev = evdev.InputDevice(tap)
@@ -715,6 +788,11 @@ def watch_power_save():
                 except (subprocess.SubprocessError, OSError) as e:
                     log("touch rotation:", e)
             m = re.search(r"'PowerSaveMode': <(\d+)>", line)
+            while own_modes and own_modes[0][1] < time.monotonic():
+                own_modes.pop(0)
+            if m and own_modes and own_modes[0][0] == m.group(1):
+                own_modes.pop(0)	# rewake's own off and on
+                continue
             if m and dock_off:
                 # The TV blanking and waking: the panel stays off behind the lid, and so does its touch
                 log("power save mode", m.group(1), "(docked, panel off)")
@@ -722,13 +800,16 @@ def watch_power_save():
                 log("power save mode", m.group(1))
                 touch_lpm(m.group(1) != "0")
                 panel_off(m.group(1) != "0")
-                if m.group(1) == "0":
+                if m.group(1) != "0":
+                    going_off()	# GNOME's own blank (an idle lock screen)
+                else:
                     with busy:
+                        # Woken by other input (a Bluetooth keyboard or mouse, a resume): mutter switched
+                        # the panel on itself
+                        rewake_session(user, uid)
                         if bl_get() == 1 and saved_level:
-                            # Woken by other input (a Bluetooth keyboard
-                            # or mouse): mutter switched the panel on, but
-                            # the backlight is still at the fade's 1.
-                            fade_in(saved_level)
+                            # and the backlight is still at the blank's 1
+                            restore_level(saved_level)
         p.wait()
         time.sleep(2)
 

@@ -14,6 +14,20 @@ Use the `main` branch.
 New in this version
 ===================
 
+November 13:
+
+* **The panel is powered off while the tablet sleeps, and a wake comes up clean.** Kept powered, the panel
+  cost about 190 mA asleep (2.7 % an hour, two days on a charge); powered off, a wake came up broken (the
+  two halves skewed), as noise, or black, about half the time. The cause was the order: the DSI host came
+  up, its continuous HS clock running, before the panel driver reset the panel, and the Anapass TCON wants
+  VDD, reset, TCON ready and only then the clock (Samsung's `samsung,anapass-power-seq`). The panel now
+  resets before the DSI host starts (`clock_after_reset`, on by default) and gets its init commands from
+  enable(). Every wake since was clean, by eye on the tablet, and double tap to wake works again. Blanking
+  powers the panel off (`keep_power=0` in the image): about 20 mA in s2idle. A battery run over days is
+  not done yet. See Display.
+* **Brightness changes at once.** The panel driver's fade (`fade`) and the power key daemon's are off: on
+  this tablet both were slow. The tablet's image turns GNOME's automatic brightness off; it jumped.
+
 November 12:
 
 * **The Book Cover Keyboard is on.** Its device tree nodes are now in the DTB by default, and gpio0-2 are
@@ -157,14 +171,18 @@ Display: Samsung AMSA05RB01 panel behind an Anapass ANA38401 (`panel-samsung-ana
   blanks with display off only and keeps the TCON and panel powered, about 90 mA more, in suspend too.
   After a power-off, "display on" (29h) goes out from a delayed work 100 ms after enable(), when the first
   frames have reached the panel, and again (up to 5 times) until its power mode (0Ah) reads display on: sent
-  from enable(), before any frame, it was lost and the panel fell back to black. **Known problem:** even so,
-  the first picture after such a cold wake comes up broken (the two DSI halves skewed by some lines, a
-  touch redraws it) or stays black. The cause is not proven; the commands sent after enable() reach DSI0
-  only and probably delay its frames against DSI1's. The tablet runs with `keep_power=1` until that is
-  solved.
+  from enable(), before any frame, it was lost and the panel fell back to black.
+* Power-on order: VDD, reset, TCON ready, and only then the DSI host and its HS clock, as Samsung's
+  Anapass sequence has it (`clock_after_reset`, read at probe; on by default). The panel then skips
+  `prepare_prev_first`, prepare() only powers and resets, and enable() sends the init commands and the
+  brightness. With the host and its clock up before the reset (`clock_after_reset=0`), a cold wake came
+  up broken (the two DSI halves skewed), as noise, or black, about half the time; the power key daemon
+  then blanked and unblanked once more with `keep_power` set, which cleaned it up at the cost of a blink
+  and a second. `cold_starts` counts finished cold starts for that; `cold_display_on=0` left display on
+  to that second wake and was worse.
 * Brightness: AID (emission duty) plus a gamma (83h) per luminance step, from Samsung's smart-dimming
   algorithm run offline (`panel-samsung-ana38401-gamma.h`). 83h has to be rewritten before every gamma
-  latch. `min_level` sets the lowest level; changes fade over about half a second (`fade`).
+  latch. `min_level` sets the lowest level; `fade` fades changes over about half a second (off by default).
 * Off from probe until the first enable(): systemd restoring the saved brightness before the DSI link
   was up flashed the panel bright, with lines over half of it.
 * Off and on: from disable() to enable() a brightness change is only stored, and a fade still running is
