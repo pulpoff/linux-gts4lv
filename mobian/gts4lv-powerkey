@@ -87,6 +87,27 @@ def screensaver_async(user, uid, method):
                      env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def vibeos_shell():
+    """The session runs the VibeOS shell (gnome-shell --mode=vibeos)."""
+    for c in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            a = open(c, "rb").read().split(b"\0")
+        except OSError:
+            continue
+        if a and a[0].endswith(b"gnome-shell") and b"--mode=vibeos" in a:
+            return True
+    return False
+
+
+def vibeos_wake(user, uid):
+    """The VibeOS shell never sees the grabbed power key, and the panel coming on with the idle time reset does
+    not wake it: its black sleep layer stayed over a panel that was on, and the screen looked dead (11-19).
+    Its ScreenSaver SetActive(false) is its wake: onto its lock screen, never past it (GNOME's shield unlocks
+    on that call, so only for VibeOS)."""
+    if user not in GREETERS and vibeos_shell():
+        screensaver(user, uid, "SetActive", "false")
+
+
 DC = ["org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig"]
 
 
@@ -265,6 +286,11 @@ press_done = 0.0
 SLEEP_AFTER = int(os.environ.get("GTS4LV_SLEEP_AFTER", 120))
 RESLEEP_AFTER = int(os.environ.get("GTS4LV_RESLEEP_AFTER", 10))
 SLEEP_ALARM = int(os.environ.get("GTS4LV_SLEEP_ALARM", 0))	# testing: an RTC wake after this many s
+# The radios soft-blocked for a sleep (rfkill types, space-separated). None since 2026-11-20: with Bluetooth
+# blocked just before it, the s2idle became a reset some 20 s in, in 3 of the 4 tests that ran long enough (never
+# with Bluetooth left on), and every sleep of 11-20 on battery ended that way. Bluetooth works on this tablet only
+# since 11-11; its WCN3990 shares the 1.8/1.3/3.3 V supplies with the Wi-Fi. Wi-Fi and Bluetooth stay as set.
+SLEEP_RADIOS = os.environ.get("GTS4LV_SLEEP_RADIOS", "").split()
 SLEEP_ON_CHARGER = os.environ.get("GTS4LV_SLEEP_ON_CHARGER") == "1"	# testing over USB
 # On the charger it stays up, however full (owner, 2026-11-09: "stay awake when on charge"; until then it slept
 # from 90 %, the earlier rule "charge first, then sleep"). So does it with a display on the DP output, connected
@@ -455,7 +481,7 @@ def system_sleep():
     hold_since = time.monotonic()
     blocked = []
     for d in glob.glob("/sys/class/rfkill/rfkill*"):
-        if open(d + "/type").read().strip() in ("wlan", "bluetooth") and read_int(d + "/soft") == 0:
+        if open(d + "/type").read().strip() in SLEEP_RADIOS and read_int(d + "/soft") == 0:
             blocked.append(d)
             open(d + "/soft", "w").write("1")
     subprocess.run(["systemctl", "stop", *SLEEP_STOP])
@@ -635,6 +661,7 @@ def _pressed(want):
                          "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
                          "--method", "org.gnome.Mutter.IdleMonitor.ResetIdletime")
             rewake_session(user, uid)
+            vibeos_wake(user, uid)
             if level:
                 restore_level(level)
     except subprocess.TimeoutExpired:
@@ -712,6 +739,7 @@ vol = [evdev.InputDevice(d) for d in (find_device("gpio-keys"), find_device("pm8
 # gts4lv-touchd's double-tap device: KEY_WAKEUP wakes the screen here (grabbed,
 # so GNOME does not wake the panel on its own, behind this program's back).
 tap = find_device("gts4lv double tap")
+tap_dev = None
 if tap:
     tap_dev = evdev.InputDevice(tap)
     tap_dev.grab()
@@ -727,7 +755,8 @@ if KEY_DEBUG:
     for d in [pwr_dev, *vol] + ([tap_dev] if tap else []):
         if d:
             log("key debug: fd", d.fd, d.path, d.name)
-ui = evdev.UInput({ecodes.EV_KEY: [ecodes.KEY_VOLUMEUP, ecodes.KEY_VOLUMEDOWN],
+# KEY_POWER: the power key sent on for the VibeOS shell (watch_shell_keys)
+ui = evdev.UInput({ecodes.EV_KEY: [ecodes.KEY_VOLUMEUP, ecodes.KEY_VOLUMEDOWN, ecodes.KEY_POWER],
                    ecodes.EV_SW: [ecodes.SW_LID]}, name="gts4lv volume keys")
 def seat_active():
     """seat0's active session id, from logind's state file (a read, no runuser)."""
@@ -807,6 +836,7 @@ def watch_power_save():
                         # Woken by other input (a Bluetooth keyboard or mouse, a resume): mutter switched
                         # the panel on itself
                         rewake_session(user, uid)
+                        vibeos_wake(user, uid)
                         if bl_get() == 1 and saved_level:
                             # and the backlight is still at the blank's 1
                             restore_level(saved_level)
@@ -814,6 +844,38 @@ def watch_power_save():
         time.sleep(2)
 
 
+# The VibeOS shell takes the power key and double tap itself, through mutter, as on the phones: its short
+# press, long-press power menu, power + volume-down screenshot and its "double tap to wake" setting, with its
+# own 1.5 s floor between the panel going off and a wake (the 0.64 s off-on of 2026-11-19 12:22 hung the
+# tablet). While it runs, double tap is ungrabbed and its presses ignored here; the panel glue (touch, sleep,
+# cover, volume) stays. The power key stays grabbed: the DT reports it as KEY_SCREENLOCK, which XKB makes
+# XF86ScreenSaver, a screen lock to GNOME that the shell (it takes XF86PowerOff) never saw. Its presses and
+# releases are sent on as KEY_POWER through the virtual device instead, so the shell gets them, and logind's
+# HandlePowerKeyLongPress=poweroff applies to a hold (HandlePowerKey=ignore: a short press does nothing there).
+shell_keys = False
+shell_fds = {tap_dev.fd} if tap_dev else set()
+power_sent = False	# a KEY_POWER press sent on, its release not yet
+
+
+def watch_shell_keys():
+    global shell_keys
+    while True:
+        want = vibeos_shell()
+        if want != shell_keys:
+            if tap_dev:
+                try:
+                    if want:
+                        tap_dev.ungrab()
+                    else:
+                        tap_dev.grab()
+                except OSError as e:
+                    log("grab", tap_dev.name, e)
+            shell_keys = want
+            log("power key (sent on as KEY_POWER) and double tap:", "the VibeOS shell's" if want else "this program's")
+        time.sleep(2)
+
+
+threading.Thread(target=watch_shell_keys, daemon=True).start()
 threading.Thread(target=watch_power_save, daemon=True).start()
 threading.Thread(target=sleeper, daemon=True).start()
 
@@ -837,6 +899,15 @@ while True:
                 ui.write(EV_SW, code, value)
             elif typ == 0:
                 ui.syn()
+        if pwr_dev and fd == pwr_dev.fd and (shell_keys or power_sent):
+            # the VibeOS shell's (watch_shell_keys), and the release of a press that went there
+            if typ == EV_KEY and code in (KEY_POWER, KEY_SCREENLOCK):
+                ui.write(EV_KEY, KEY_POWER, value)
+                ui.syn()
+                power_sent = value != 0
+            continue
+        if shell_keys and fd in shell_fds:
+            continue	# the VibeOS shell's (watch_shell_keys)
         if typ == EV_KEY and code == KEY_POWER and value == 1:
             pressed(at=at)
         elif typ == EV_KEY and code == ecodes.KEY_WAKEUP and value == 1:
