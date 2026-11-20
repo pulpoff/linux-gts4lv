@@ -15,6 +15,7 @@
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include "sdm670.dtsi"
 #include "pm660.dtsi"
 #include "pm660l.dtsi"
@@ -68,6 +69,19 @@
 	 * simpledrm wait for that node to probe, which a bare node never does,
 	 * so there was no /dev/dri and GDM no Wayland (2026-10-27).
 	 */
+
+	/*
+	 * Coin DC motor on PM660L L8 (downstream samsung,vib_type = "COINDC"): rumble effects switch the LDO.
+	 * Only the LTE model (SM-T725) has the motor; this Wi-Fi model has none (L8 switched on, nothing moved).
+	 */
+	vibrator {
+		compatible = "regulator-haptic";
+		status = "disabled";
+		haptic-supply = <&vreg_l8b_3p3>;
+		/* The LDO steps in 8 mV: 3.300 V is not a setting, so stay inside its own range. */
+		min-microvolt = <3304000>;
+		max-microvolt = <3312000>;
+	};
 
 	gpio-keys {
 		compatible = "gpio-keys";
@@ -418,6 +432,16 @@
 			regulator-min-microvolt = <3088000>;
 			regulator-max-microvolt = <3100000>;
 			regulator-enable-ramp-delay = <250>;
+		};
+
+		/* The coin vibration motor (downstream msm_vibrator vibr_vdd = "pm660l_l8"): on = spinning. */
+		vreg_l8b_3p3: ldo8 {
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3312000>;
+			regulator-enable-ramp-delay = <250>;
+			/* In LPM an LDO gives a few mA, not the coin motor's start-up current; stock
+			 * switches to HPM at any load (qcom,mode-threshold-currents = <0 1>). */
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_bob: bob {
