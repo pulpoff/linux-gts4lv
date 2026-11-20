@@ -61,6 +61,11 @@ static int gpio_sbu_switch_set(struct typec_switch_dev *sw,
 	return 0;
 }
 
+/* Debug: drive the select line to this raw level on every mux set (-1: leave it to the switch) */
+static int select_raw = -1;
+module_param(select_raw, int, 0644);
+MODULE_PARM_DESC(select_raw, "Raw select level applied on each mux set, -1 to follow the orientation (debug)");
+
 static int gpio_sbu_mux_set(struct typec_mux_dev *mux,
 			    struct typec_mux_state *state)
 {
@@ -86,6 +91,8 @@ static int gpio_sbu_mux_set(struct typec_mux_dev *mux,
 	}
 
 	gpiod_set_value_cansleep(sbu_mux->enable_gpio, sbu_mux->enabled);
+	if (select_raw >= 0)
+		gpiod_set_raw_value_cansleep(sbu_mux->select_gpio, select_raw);
 
 	mutex_unlock(&sbu_mux->lock);
 

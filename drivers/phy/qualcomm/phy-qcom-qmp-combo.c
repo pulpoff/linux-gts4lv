@@ -3156,6 +3156,11 @@ static void qmp_v3_configure_dp_tx(struct qmp_combo *qmp)
 	writel(bias_en, qmp->dp_tx2 + QSERDES_V3_TX_TRANSCEIVER_BIAS_EN);
 }
 
+/* Debug: power all four DP lanes whatever the lane count, to try lane maps */
+static bool dp_all_lanes;
+module_param(dp_all_lanes, bool, 0644);
+MODULE_PARM_DESC(dp_all_lanes, "Power all four DP lanes (debug)");
+
 static bool qmp_combo_configure_dp_mode(struct qmp_combo *qmp)
 {
 	bool reverse = (qmp->orientation == TYPEC_ORIENTATION_REVERSE);
@@ -3165,9 +3170,9 @@ static bool qmp_combo_configure_dp_mode(struct qmp_combo *qmp)
 	val = DP_PHY_PD_CTL_PWRDN | DP_PHY_PD_CTL_AUX_PWRDN |
 	      DP_PHY_PD_CTL_PLL_PWRDN | DP_PHY_PD_CTL_DP_CLAMP_EN;
 
-	if (dp_opts->lanes == 4 || reverse)
+	if (dp_opts->lanes == 4 || reverse || dp_all_lanes)
 		val |= DP_PHY_PD_CTL_LANE_0_1_PWRDN;
-	if (dp_opts->lanes == 4 || !reverse)
+	if (dp_opts->lanes == 4 || !reverse || dp_all_lanes)
 		val |= DP_PHY_PD_CTL_LANE_2_3_PWRDN;
 
 	writel(val, qmp->dp_dp_phy + QSERDES_DP_PHY_PD_CTL);
@@ -3627,6 +3632,18 @@ static int qmp_combo_dp_calibrate(struct phy *phy)
 	return ret;
 }
 
+/* Debug: force the PHY's orientation, 0 normal or 1 reverse (-1: as switched) */
+static int dp_orientation = -1;
+module_param(dp_orientation, int, 0644);
+MODULE_PARM_DESC(dp_orientation, "Force the PHY orientation: 0 normal, 1 reverse, -1 as switched (debug)");
+
+static void qmp_combo_force_orientation(struct qmp_combo *qmp)
+{
+	if (dp_orientation >= 0)
+		qmp->orientation = dp_orientation ? TYPEC_ORIENTATION_REVERSE :
+						    TYPEC_ORIENTATION_NORMAL;
+}
+
 static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
 {
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
@@ -3637,6 +3654,8 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
 
 	if (!force && qmp->init_count++)
 		return 0;
+
+	qmp_combo_force_orientation(qmp);
 
 	ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
 	if (ret) {
@@ -3790,6 +3809,13 @@ static int qmp_combo_dp_exit(struct phy *phy)
 	return 0;
 }
 
+/* Debug: TX_POL_INV of the first and second DP TX blocks at power on (-1: the table's) */
+static int dp_tx_pol_inv = -1, dp_tx2_pol_inv = -1;
+module_param(dp_tx_pol_inv, int, 0644);
+module_param(dp_tx2_pol_inv, int, 0644);
+MODULE_PARM_DESC(dp_tx_pol_inv, "DP TX block 1 TX_POL_INV override, -1 for the default (debug)");
+MODULE_PARM_DESC(dp_tx2_pol_inv, "DP TX block 2 TX_POL_INV override, -1 for the default (debug)");
+
 static int qmp_combo_dp_power_on(struct phy *phy)
 {
 	struct qmp_combo *qmp = phy_get_drvdata(phy);
@@ -3799,10 +3825,17 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 
 	mutex_lock(&qmp->phy_mutex);
 
+	qmp_combo_force_orientation(qmp);
+
 	qmp_combo_dp_serdes_init(qmp);
 
 	qmp_configure_lane(qmp->dev, tx, cfg->dp_tx_tbl, cfg->dp_tx_tbl_num, 1);
 	qmp_configure_lane(qmp->dev, tx2, cfg->dp_tx_tbl, cfg->dp_tx_tbl_num, 2);
+
+	if (dp_tx_pol_inv >= 0)
+		writel(dp_tx_pol_inv, tx + cfg->regs[QPHY_TX_TX_POL_INV]);
+	if (dp_tx2_pol_inv >= 0)
+		writel(dp_tx2_pol_inv, tx2 + cfg->regs[QPHY_TX_TX_POL_INV]);
 
 	/* Configure special DP tx tunings */
 	cfg->configure_dp_tx(qmp);

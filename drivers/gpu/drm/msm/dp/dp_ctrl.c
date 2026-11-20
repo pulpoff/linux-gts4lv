@@ -429,6 +429,11 @@ static void msm_dp_ctrl_config_ctrl(struct msm_dp_ctrl_private *ctrl)
 	msm_dp_write_link(ctrl, REG_DP_CONFIGURATION_CTRL, config);
 }
 
+/* Debug: LOGICAL2PHYSICAL_LANE_MAPPING value, also set before training (-1: from DT) */
+static int lane_map_override = -1;
+module_param(lane_map_override, int, 0644);
+MODULE_PARM_DESC(lane_map_override, "DP lane mapping register override, 2 bits per logical lane (debug)");
+
 static void msm_dp_ctrl_lane_mapping(struct msm_dp_ctrl_private *ctrl)
 {
 	u32 *lane_map = ctrl->link->lane_map;
@@ -438,6 +443,9 @@ static void msm_dp_ctrl_lane_mapping(struct msm_dp_ctrl_private *ctrl)
 	ln_mapping |= lane_map[1] << LANE1_MAPPING_SHIFT;
 	ln_mapping |= lane_map[2] << LANE2_MAPPING_SHIFT;
 	ln_mapping |= lane_map[3] << LANE3_MAPPING_SHIFT;
+
+	if (lane_map_override >= 0)
+		ln_mapping = lane_map_override & 0xff;
 
 	msm_dp_write_link(ctrl, REG_DP_LOGICAL2PHYSICAL_LANE_MAPPING,
 			ln_mapping);
@@ -1628,6 +1636,8 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
 	u8 assr;
 	struct msm_dp_link_info link_info = {0};
 
+	if (lane_map_override >= 0)
+		msm_dp_ctrl_lane_mapping(ctrl);
 	msm_dp_ctrl_config_ctrl(ctrl);
 
 	link_info.num_lanes = ctrl->link->link_params.num_lanes;
