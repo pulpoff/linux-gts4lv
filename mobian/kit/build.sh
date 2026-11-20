@@ -12,7 +12,15 @@ mkdir -p $OUT
 W=$(mktemp -d $OUT/work.XXXX)
 
 # --- kernel + appended DTB (ABL reads the DTB from the end of Image.gz) ---
-cat $B/arch/arm64/boot/Image.gz $B/arch/arm64/boot/dts/qcom/sdm670-samsung-gts4lvwifi.dtb > $W/kernel
+# PUBLIC=1: the DTB without this tablet's Bluetooth address (local-bd-address all zeros: each tablet sets
+# its own from EFS, gts4lv-bt-addr in the clean image)
+DTB=$B/arch/arm64/boot/dts/qcom/sdm670-samsung-gts4lvwifi.dtb
+if [ -n "${PUBLIC:-}" ]; then
+	cp $DTB $W/gts4lv.dtb && DTB=$W/gts4lv.dtb
+	fdtput -t bx $DTB /soc@0/geniqup@8c0000/serial@898000/bluetooth local-bd-address 0 0 0 0 0 0
+	[ "$(fdtget -t bx $DTB /soc@0/geniqup@8c0000/serial@898000/bluetooth local-bd-address)" = "0 0 0 0 0 0" ]
+fi
+cat $B/arch/arm64/boot/Image.gz $DTB > $W/kernel
 
 # --- recovery_dtbo: Lineage's own, byte for byte ---
 # ABL refused every overlay we built (no-op ones included) and accepts this one;
@@ -67,8 +75,15 @@ SZ=$(stat -c %s $OUT/recovery-mainline.img)
 
 # --- the same partition with U-Boot in front: its menu adds LineageOS and its recovery ---
 U=${U:-/usr/src/uboot-gts4lv/build/u-boot-nodtb.bin}
-python3 $K/mkrecpart.py --uboot $U --dtb $B/arch/arm64/boot/dts/qcom/sdm670-samsung-gts4lvwifi.dtb \
+python3 $K/mkrecpart.py --uboot $U --dtb $DTB \
 	--kernel $B/arch/arm64/boot/Image.gz --initramfs $W/initramfs.cpio.gz -o $OUT/recovery-uboot.img
+# UDUAL: a second U-Boot (the dual-boot one, when U is the Linux-only one) in front of the very same
+# LineageOS recovery and Linux: recovery-uboot-dual.img differs from recovery-uboot.img in its first 4 MiB only
+if [ -n "${UDUAL:-}" ]; then
+	python3 $K/mkrecpart.py --uboot $UDUAL --dtb $DTB \
+		--kernel $B/arch/arm64/boot/Image.gz --initramfs $W/initramfs.cpio.gz -o $OUT/recovery-uboot-dual.img
+	cmp -s -i 4194304 $OUT/recovery-uboot.img $OUT/recovery-uboot-dual.img || { echo "the two partitions differ after 4 MiB"; exit 1; }
+fi
 
 # --- sideload zip: Lineage's own update-binary + an edify script ---
 Z=$W/zip
