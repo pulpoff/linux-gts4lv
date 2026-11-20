@@ -14,6 +14,28 @@ Use the `main` branch.
 New in this version
 ===================
 
+November 20:
+
+* **Sleep no longer turns into a reset.** The power key daemon soft-blocked Wi-Fi and Bluetooth before every
+  sleep. With Bluetooth blocked just before it, s2idle became a hard reset about 20 s in (3 of the 4 tests that
+  ran that long, never with Bluetooth left on), and since Bluetooth works every sleep on battery ended that
+  way: off the charger the tablet rebooted every few minutes. The daemon now leaves both radios as they are
+  (`GTS4LV_SLEEP_RADIOS` blocks some again). A 17-minute sleep on battery came back on the same boot. Why
+  Bluetooth's power-off resets the tablet in sleep is not known yet (the WCN3990 shares its supplies with
+  Wi-Fi), so Bluetooth turned off by hand before a sleep may still do it.
+* **The VibeOS shell takes the power key** (`mobian/gts4lv-powerkey`). The daemon sends its presses on to the
+  shell as KEY_POWER through its virtual device, so the shell's short press, power menu, screenshot and
+  double tap work as on the phones. The daemon keeps touch, the cover, volume and sleep.
+* **uclamp** (`sdm670.config`): `CONFIG_UCLAMP_TASK` and `_GROUP`, so mutter's uclamp_min puts the shell's
+  main thread on a big core.
+* **Debug parameters from the DisplayPort bring-up**, all off by default: `msm.lane_map_override`,
+  `phy_qcom_qmp_combo.dp_all_lanes`, `.dp_orientation`, `.dp_tx_pol_inv` and `.dp_tx2_pol_inv`, and
+  `gpio_sbu_mux.select_raw`.
+* **Image tools** (`mobian/kit`): `init` also boots a tablet whose whole userdata partition is the Linux root
+  (the "whole tablet" install, checked with `e2fsck -p` before every mount), besides the image next to
+  LineageOS. `build.sh` with `PUBLIC=1` writes a DTB with the Bluetooth address zeroed, and with `UDUAL` a
+  second recovery image with the dual-boot U-Boot.
+
 November 13:
 
 * **The panel is powered off while the tablet sleeps, and a wake comes up clean.** Kept powered, the panel
