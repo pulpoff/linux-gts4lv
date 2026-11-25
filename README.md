@@ -2,7 +2,8 @@ Linux 7.2.15 for the Samsung Galaxy Tab S5e (gts4lvwifi, SM-T720)
 ==================================================================
 
 Mainline Linux for the Samsung Galaxy Tab S5e Wi-Fi (SM-T720, codename gts4lvwifi, Snapdragon 670 /
-SDM670). It runs the tablet on **Mobian** (Debian trixie with Mobian's repository) with GNOME and GDM.
+SDM670). It runs the tablet on **[VibeOS](https://github.com/pulpoff/vibeos)** (Debian with Mobian's
+repository and VibeOS's GNOME Shell).
 
 The tree is stable **v7.2.15**, plus the SDM670 work of
 [sdm670-mainline/linux](https://gitlab.com/sdm670-mainline/linux) (tag `sdm670-v7.2.3_beta2`, brought up
