@@ -73,10 +73,11 @@
 	/*
 	 * Coin DC motor on PM660L L8 (downstream samsung,vib_type = "COINDC"): rumble effects switch the LDO.
 	 * Only the LTE model (SM-T725) has the motor; this Wi-Fi model has none (L8 switched on, nothing moved).
+	 * The node is enabled, as in the DTB the 0.1.4.3 and 0.1.5 releases shipped; set status = "disabled"
+	 * here for a Wi-Fi tablet that should not switch L8 on.
 	 */
 	vibrator {
 		compatible = "regulator-haptic";
-		status = "disabled";
 		haptic-supply = <&vreg_l8b_3p3>;
 		/* The LDO steps in 8 mV: 3.300 V is not a setting, so stay inside its own range. */
 		min-microvolt = <3304000>;
