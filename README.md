@@ -109,7 +109,7 @@ What works
 
 | Part | State |
 | --- | --- |
-| Display | 2560x1600 AMOLED on the MSM display engine, brightness with Samsung's gamma per level, fades |
+| Display | 2560x1600 AMOLED on the MSM display engine, brightness with Samsung's gamma per level (no fades by default) |
 | HDMI | DisplayPort alt mode on the USB-C port, through a USB-C-to-HDMI dock: up to 4096x2160 30 Hz, with sound |
 | GPU | Adreno 615, OpenGL ES 3.2 / GL 4.6 and Vulkan (Turnip) |
 | Touchscreen | STM FTS1BA90A, through a small userspace driver (`mobian/gts4lv-touchd.c`) |
@@ -131,7 +131,8 @@ the CPUs power down, but the chip does not yet reach AOSS sleep or CX collapse),
 plugged in while the tablet sleeps should now wake it; that is not verified yet. Of the charging cases, 9 V
 from a dock was checked; 5 V at 3 A from a PD charger was not. The
 cameras can stop delivering frames after many starts and stops; that is being looked at. OTG host mode is
-in place but not yet tested with a device. The Book Cover Keyboard has not been tried on a tablet yet. HDMI:
+in place but not yet tested with a device. The Book Cover Keyboard has not been tried on a tablet yet. The Wi-Fi tablet has no vibration motor; its DTB still enables the LTE model's `vibrator`
+node (a rumble switches PM660L L8 on for nothing), as the releases shipped it. HDMI:
 only one plug orientation of the USB-C cable has been tried, the tested dock needs 24 bits per pixel
 (`msm.dp_max_bpp=24`, no picture at 30), and the fix for both screens freezing when the dock was unplugged
 and plugged in again after the panel was switched off is in this tree but not yet tested on the tablet.
@@ -147,7 +148,8 @@ overlay that does not apply, so the DTB exports the labels that overlay refers t
 (`sdm670-samsung-gts4lvwifi-dtbo-mask.dtsi`).
 
 The kernel is `Image.gz` with the DTB appended, built from `arch/arm64/configs/defconfig` plus
-`sdm670.config`.
+`sdm670.config` and `gts4lv.config`: `make ARCH=arm64 defconfig sdm670.config gts4lv.config`, then
+`make LOCALVERSION=-uc` for the releases' `7.2.15-gts4lv-uc`.
 
 Boot with `fw_devlink.sync_state=timeout`. The GPU's GMU is set up by the Adreno driver and never gets a
 driver of its own, so GCC's and GPUCC's sync_state never runs, and without the timeout every power
