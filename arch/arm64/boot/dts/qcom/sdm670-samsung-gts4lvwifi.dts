@@ -46,6 +46,9 @@
 	qcom,board-id = <0 0>;
 
 	aliases {
+		/* the eMMC stays mmcblk0 whichever host probes first */
+		mmc0 = &sdhc_1;
+		mmc1 = &sdhc_2;
 		serial1 = &uart6;	/* Bluetooth; geni-serial refuses a port without a line */
 	};
 
@@ -397,6 +400,7 @@
 		qcom,pmic-id = "b";
 
 		vdd-l1-l9-l10-supply = <&vreg_s2b_1p05>;
+		vdd-l2-supply = <&vreg_bob>;
 		vdd-l3-l5-l7-l8-supply = <&vreg_bob>;
 		vdd-l4-l6-supply = <&vreg_bob>;
 		vdd-bob-supply = <&vph_pwr>;
@@ -405,6 +409,18 @@
 			regulator-min-microvolt = <880000>;
 			regulator-max-microvolt = <900000>;
 			regulator-enable-ramp-delay = <250>;
+		};
+
+		/*
+		 * The microSD card's I/O: 1.8 V for UHS-I, else 2.96 V. Both are
+		 * on this PLDO's 8 mV steps from 1.664 V (n = 17 and 162). HPM: in
+		 * LPM an LDO gives only a few mA.
+		 */
+		vreg_l2b_2p95: ldo2 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-enable-ramp-delay = <250>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		/* Downstream's icnss "vdd-3.3"; the mainline binding has no such supply. */
@@ -419,6 +435,14 @@
 			regulator-min-microvolt = <2960000>;
 			regulator-max-microvolt = <2960000>;
 			regulator-enable-ramp-delay = <250>;
+		};
+
+		/* The microSD card; HPM, as L2B. */
+		vreg_l5b_2p95: ldo5 {
+			regulator-min-microvolt = <2960000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-enable-ramp-delay = <250>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		/* Touchscreen AVDD (downstream stm,regulator_avdd = "pm660l_l6"). */
@@ -508,6 +532,19 @@
 	status = "okay";
 };
 
+/* The microSD slot: card detect on gpio3, up to SDR104. */
+&sdhc_2 {
+	pinctrl-0 = <&sdc2_state_on &sd_card_det_n>;
+	pinctrl-1 = <&sdc2_state_off &sd_card_det_n>;
+
+	vmmc-supply = <&vreg_l5b_2p95>;
+	vqmmc-supply = <&vreg_l2b_2p95>;
+
+	cd-gpios = <&tlmm 3 GPIO_ACTIVE_LOW>;
+
+	status = "okay";
+};
+
 /*
  * POGO keyboard (stm32-pogo-kbd, nodes at the end of this file). On since the
  * 2026-11-12 build: comment this out for a DTB without it. The driver needs
@@ -519,15 +556,24 @@
 /*
  * Secure-world GPIOs on SDM670 phones; touching them resets the SoC. That is
  * the Pixel 3a's list; this tablet's own kernel drives gpio0/1 (QUP0 SE0 I2C,
- * the POGO keyboard) and gpio2 (the POGO FPGA's CRESET_B), so with the POGO
- * keyboard only gpio3 of the first four stays reserved.
+ * the POGO keyboard), gpio2 (the POGO FPGA's CRESET_B) and gpio3 (the microSD
+ * card detect), so with the POGO keyboard none of the first four stays
+ * reserved.
  */
 &tlmm {
 #ifdef GTS4LV_POGO_KEYBOARD
-	gpio-reserved-ranges = <3 1>, <81 4>;
+	gpio-reserved-ranges = <81 4>;
 #else
-	gpio-reserved-ranges = <0 4>, <81 4>;
+	gpio-reserved-ranges = <0 3>, <81 4>;
 #endif
+
+	/* microSD card detect: low while a card is in; no pull from the SoC */
+	sd_card_det_n: sd-card-det-n-state {
+		pins = "gpio3";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
 
 	/* the charger's open-drain nINT has its own pull-up; the reset pull-down held it low */
 	charger_int_default: charger-int-state {
