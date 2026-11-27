@@ -12,6 +12,14 @@ to 7.2.15 with the stable incremental patches), plus the tablet changes listed b
 7.2.15 is the last 7.2 stable release: kernel.org has marked 7.2 end of life, and this tree stays on it.
 Use the `main` branch.
 
+Releases
+========
+
+* `vibeos-0.1.4.3`: the kernel, modules and DTB that VibeOS 0.1.4.3 ships for this tablet.
+* `vibeos-0.1.5`: the same build, shipped again with VibeOS 0.1.5.
+
+Both tags point at one commit, which `main` contains; build it as described under Booting it.
+
 New in this version
 ===================
 
