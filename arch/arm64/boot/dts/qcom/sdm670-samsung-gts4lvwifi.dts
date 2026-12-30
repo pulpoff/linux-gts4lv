@@ -110,7 +110,8 @@
 	/*
 	 * Samsung's charger, fuel gauge and USB-PD controller sit on bit-banged
 	 * buses (downstream i2c@24/26/28). sm5705-battery reports the fuel gauge
-	 * and the charger's VBUS state; both chips charge on their own.
+	 * and the charger's VBUS state; the charger charges on its own, unless
+	 * its nCHGEN pin tells it not to.
 	 */
 	i2c-fuelgauge {
 		compatible = "i2c-gpio";
@@ -142,7 +143,9 @@
 			/* nINT: a cable plugged in (VBUS) wakes the system */
 			interrupts-extended = <&tlmm 22 IRQ_TYPE_LEVEL_LOW>;
 			pinctrl-names = "default";
-			pinctrl-0 = <&charger_int_default>;
+			pinctrl-0 = <&charger_int_default>, <&charger_en_default>;
+			/* nCHGEN (stock: battery,chg_gpio_en): high stops charging, not the buck */
+			charge-enable-gpios = <&tlmm 134 GPIO_ACTIVE_LOW>;
 		};
 	};
 
@@ -532,6 +535,13 @@
 	/* the charger's open-drain nINT has its own pull-up; the reset pull-down held it low */
 	charger_int_default: charger-int-state {
 		pins = "gpio22";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	charger_en_default: charger-en-state {
+		pins = "gpio134";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
