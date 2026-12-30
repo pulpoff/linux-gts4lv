@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Silicon Mitus SM5705 fuel gauge and charger status, read-only.
+ * Silicon Mitus SM5705 fuel gauge and charger status.
  *
  * The fuel gauge (i2c 0x71) runs its own model, so this only reports what it
  * computes; the charger (i2c 0x49) charges on its own and is only asked
- * whether VBUS is present. With an interrupt, a cable plugged in or pulled
+ * whether VBUS is present, and told whether to charge at all, through its
+ * nCHGEN pin as the stock kernel does. With an interrupt, a cable plugged in or pulled
  * out also wakes the system. Register formats are from Samsung's downstream
  * drivers (sm5705_fuelgauge.c, sm5705_charger.c).
  */
@@ -55,6 +56,7 @@ struct sm5705 {
 	struct delayed_work work;
 	u32 charge_full_design;
 	struct gpio_desc *int_gpio;	/* nINT from chg_int_line, else NULL */
+	struct gpio_desc *chgen;	/* nCHGEN, asserted while it may charge, else NULL */
 };
 
 static int fg_read(struct sm5705 *sm, u8 reg)
@@ -72,13 +74,17 @@ static int sm5705_battery_status(struct sm5705 *sm, int soc, int cur_ma)
 {
 	struct power_supply *chg = sm5705_charger();
 	union power_supply_propval online = { 0 };
+	union power_supply_propval behaviour = { POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO };
 
 	if (chg) {
 		power_supply_get_property(chg, POWER_SUPPLY_PROP_ONLINE, &online);
+		power_supply_get_property(chg, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &behaviour);
 		power_supply_put(chg);
 	}
 	if (!online.intval)
 		return POWER_SUPPLY_STATUS_DISCHARGING;
+	if (behaviour.intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
 	if (soc >= 100 || cur_ma < 30)
 		return POWER_SUPPLY_STATUS_FULL;
 	return POWER_SUPPLY_STATUS_CHARGING;
@@ -217,25 +223,78 @@ static int sm5705_chg_get_property(struct power_supply *psy,
 	struct sm5705 *sm = power_supply_get_drvdata(psy);
 	int raw;
 
-	if (psp != POWER_SUPPLY_PROP_ONLINE)
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		raw = i2c_smbus_read_byte_data(sm->client, CHG_REG_STATUS1);
+		if (raw < 0)
+			return raw;
+		val->intval = !!(raw & CHG_STATUS1_VBUSPOK);
+		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		raw = gpiod_get_value_cansleep(sm->chgen);
+		if (raw < 0)
+			return raw;
+		val->intval = raw ? POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
+				    POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+		return 0;
+	default:
 		return -EINVAL;
-	raw = i2c_smbus_read_byte_data(sm->client, CHG_REG_STATUS1);
-	if (raw < 0)
-		return raw;
-	val->intval = !!(raw & CHG_STATUS1_VBUSPOK);
+	}
+}
+
+/* Charging off leaves the chip's buck on: the system goes on running from the cable. */
+static int sm5705_chg_set_property(struct power_supply *psy,
+				   enum power_supply_property psp,
+				   const union power_supply_propval *val)
+{
+	struct sm5705 *sm = power_supply_get_drvdata(psy);
+
+	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
+		return -EINVAL;
+	switch (val->intval) {
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+		gpiod_set_value_cansleep(sm->chgen, 1);
+		break;
+	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		gpiod_set_value_cansleep(sm->chgen, 0);
+		break;
+	default:
+		return -EINVAL;
+	}
+	power_supply_changed(psy);
 	return 0;
 }
 
+static int sm5705_chg_property_is_writeable(struct power_supply *psy,
+					    enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+}
+
+/* the last one only with an nCHGEN in the DT */
 static const enum power_supply_property sm5705_chg_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
 
 static const struct power_supply_desc sm5705_chg_desc = {
 	.name = "sm5705-charger",
 	.type = POWER_SUPPLY_TYPE_USB,
 	.properties = sm5705_chg_props,
+	.num_properties = ARRAY_SIZE(sm5705_chg_props) - 1,
+	.get_property = sm5705_chg_get_property,
+};
+
+static const struct power_supply_desc sm5705_chg_switch_desc = {
+	.name = "sm5705-charger",
+	.type = POWER_SUPPLY_TYPE_USB,
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+	.properties = sm5705_chg_props,
 	.num_properties = ARRAY_SIZE(sm5705_chg_props),
 	.get_property = sm5705_chg_get_property,
+	.set_property = sm5705_chg_set_property,
+	.property_is_writeable = sm5705_chg_property_is_writeable,
 };
 
 /*
@@ -403,6 +462,15 @@ static int sm5705_probe(struct i2c_client *client)
 	if (ret < 0)
 		return dev_err_probe(&client->dev, ret, "no response\n");
 
+	if (desc == &sm5705_chg_desc) {
+		/* asserted from the start: it charges, as the boot loader left it */
+		sm->chgen = devm_gpiod_get_optional(&client->dev, "charge-enable", GPIOD_OUT_HIGH);
+		if (IS_ERR(sm->chgen))
+			return dev_err_probe(&client->dev, PTR_ERR(sm->chgen), "charge-enable GPIO\n");
+		if (sm->chgen)
+			desc = &sm5705_chg_switch_desc;
+	}
+
 	cfg.drv_data = sm;
 	cfg.fwnode = dev_fwnode(&client->dev);
 	/* polled status, not an event: never a reason to stay awake */
@@ -411,7 +479,7 @@ static int sm5705_probe(struct i2c_client *client)
 	if (IS_ERR(sm->psy))
 		return PTR_ERR(sm->psy);
 
-	if (desc == &sm5705_chg_desc) {
+	if (desc != &sm5705_fg_desc) {
 		/* without it the charger still reports, polled */
 		ret = sm5705_chg_setup_irq(sm);
 		if (ret == -EPROBE_DEFER)
